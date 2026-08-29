@@ -2,7 +2,62 @@ import * as vscode from 'vscode';
 import AsyncOpenAI from "openai";
 import configData from './config.json';
 
-async function openAIcallStep(userApiKey: string, inputText: string, modelName: string): Promise<string> {
+interface ElementSelector {
+	elementName: string;
+	selector: string;
+}
+
+function extractElementSelectors(text: string): ElementSelector[] {
+	const results: ElementSelector[] = [];
+	const regex = /([\w\s\u00C0-\u024F]+?)\(([^\(\)\n]+)\)/g;
+	let match;
+	while ((match = regex.exec(text)) !== null) {
+		const selector = match[2].trim();
+		if (selector.length > 0) {
+			const words = match[1].trim().split(/\s+/);
+			const elementName = words.slice(-4).join(' ');
+			results.push({ elementName, selector });
+		}
+	}
+	return results;
+}
+
+function buildSelectorContext(selectors: ElementSelector[]): string {
+	if (selectors.length === 0) { return ''; }
+	const list = selectors
+		.map(s => `  - element "${s.elementName}" → use cy.get('${s.selector}')`)
+		.join('\n');
+	return `\n\nCRITICAL - The user has explicitly provided CSS selectors for the following UI elements using the (selector) notation in the BDD steps. You MUST use these exact selectors in the Cypress Page Object class — do NOT invent or replace them:\n${list}`;
+}
+
+interface TextAssertion {
+	selector: string;
+	text: string;
+}
+
+function extractTextAssertions(text: string): TextAssertion[] {
+	const results: TextAssertion[] = [];
+	const regex = /\(([^()]+)\)\s*\[text:\s*([\s\S]*?)\]/g;
+	let match;
+	while ((match = regex.exec(text)) !== null) {
+		const selector = match[1].trim();
+		const assertionText = match[2].trim();
+		if (selector.length > 0 && assertionText.length > 0) {
+			results.push({ selector, text: assertionText });
+		}
+	}
+	return results;
+}
+
+function buildTextAssertionContext(assertions: TextAssertion[]): string {
+	if (assertions.length === 0) { return ''; }
+	const list = assertions
+		.map((a, i) => `  ${i + 1}. selector '${a.selector}' → cy.get('${a.selector}').should('contain', '${a.text.replace(/'/g, "\\'")}')`)
+		.join('\n');
+	return `\n\nCRITICAL - The user has explicitly provided the exact expected text for the following assertions using the [text: ...] notation in the original BDD steps. This is the ONLY source of truth for these assertions. You MUST copy this text verbatim, character-for-character, into the corresponding .should('contain', ...) call — do NOT paraphrase, summarize, shorten, truncate, or substitute your own knowledge of the subject:\n${list}`;
+}
+
+async function openAIcallStep(userApiKey: string, inputText: string, modelName: string, selectorContext: string = ''): Promise<string> {
 
 	try {
 		const openai = new AsyncOpenAI({ apiKey: userApiKey });
@@ -14,7 +69,7 @@ async function openAIcallStep(userApiKey: string, inputText: string, modelName: 
 				{ role: "user", content: "for {feature} =" + configData.few_shot_assistant_feature_code },
 				{ role: "assistant", content: "the example step definition javascript file is {step} = " + configData.few_shot_assistant_step_code },
 				{
-					role: "user", content: "for {feature} = " + inputText + "lets think step by step."
+					role: "user", content: "for {feature} = " + inputText + selectorContext + "lets think step by step."
 						+ "Step 1: Strictly follow exact syntax for importing page object class.follow lower came case name convention, "
 						+ "The example syntax is - import {loginPage} from '@pages/LoginPage'"
 						+ "Step 2 : Strictly Write multiple imports when importing more than one page object class. "
@@ -48,7 +103,7 @@ async function openAIcallStep(userApiKey: string, inputText: string, modelName: 
 
 }
 
-async function openAIcallPom(userApiKey: string, inputText: string, modelName: string): Promise<string> {
+async function openAIcallPom(userApiKey: string, inputText: string, modelName: string, selectorContext: string = ''): Promise<string> {
 
 	const openai = new AsyncOpenAI({ apiKey: userApiKey });
 
@@ -69,7 +124,8 @@ async function openAIcallPom(userApiKey: string, inputText: string, modelName: s
 					"Step 7: Ensure that the Page Object Class is implemented for all page imports in the step definition file."+
 					"Step 8: Ensure the Cypress code does not have any JavaScript type errors."+
 					"Step 9: Review the generated code thoroughly. Verify each step, and if any step is not followed, rewrite the code accordingly." +
-							   "for the given {step} file =" + inputText +"the page object class implementation is {page} = "
+					selectorContext +
+								   "for the given {step} file =" + inputText +"the page object class implementation is {page} = "
 			}
 		]
 		//max_tokens: configData['gpt_max_tokens'],
@@ -137,6 +193,58 @@ function isValidBDDFormat(inputText: string): boolean {
 
     // All checks passed, valid BDD format
     return true;
+}
+
+interface CodeMetrics {
+	stepTotal: number;
+	stepWithImpl: number;
+	stepWithoutImpl: number;
+	stepFracWithImpl: number;
+	stepFracWithoutImpl: number;
+	pomTotal: number;
+	pomWithImpl: number;
+	pomWithoutImpl: number;
+	pomFracWithImpl: number;
+	pomFracWithoutImpl: number;
+	syntaxIssues: string[];
+}
+
+function computeMetrics(stepCode: string, pomCode: string): CodeMetrics {
+	const cleanStep = stepCode.replace(/```[\w]*\n?/g, '').trim();
+	const cleanPom = pomCode.replace(/```[\w]*\n?/g, '').trim();
+
+	const stepTotal = (cleanStep.match(/\b(?:Given|When|Then|And|But)\s*\(/g) || []).length;
+	const stepWithoutImpl = (cleanStep.match(/,\s*(?:async\s*)?\([^)]*\)\s*=>\s*\{\s*\}/g) || []).length;
+	const stepWithImpl = stepTotal - stepWithoutImpl;
+	const stepFracWithImpl = stepTotal > 0 ? parseFloat((stepWithImpl / stepTotal).toFixed(2)) : 0;
+	const stepFracWithoutImpl = stepTotal > 0 ? parseFloat((stepWithoutImpl / stepTotal).toFixed(2)) : 0;
+
+	const pomTotal = (cleanPom.match(/^\s{2,6}(?!\/\/)(?!elements\b)(?!constructor\b)(?:static\s+)?[a-zA-Z_$][\w$]*\s*\([^)]*\)\s*\{/gm) || []).length;
+	const pomWithoutImpl = (cleanPom.match(/^\s{2,6}(?!\/\/)(?!elements\b)(?!constructor\b)(?:static\s+)?[a-zA-Z_$][\w$]*\s*\([^)]*\)\s*\{\s*\}/gm) || []).length;
+	const pomWithImpl = pomTotal - pomWithoutImpl;
+	const pomFracWithImpl = pomTotal > 0 ? parseFloat((pomWithImpl / pomTotal).toFixed(2)) : 0;
+	const pomFracWithoutImpl = pomTotal > 0 ? parseFloat((pomWithoutImpl / pomTotal).toFixed(2)) : 0;
+
+	const syntaxIssues: string[] = [];
+	const stepOpen = (cleanStep.match(/\{/g) || []).length;
+	const stepClose = (cleanStep.match(/\}/g) || []).length;
+	if (stepOpen !== stepClose) {
+		syntaxIssues.push(`Step: chaves desequilibradas (${stepOpen} abre, ${stepClose} fecha)`);
+	}
+	const pomOpen = (cleanPom.match(/\{/g) || []).length;
+	const pomClose = (cleanPom.match(/\}/g) || []).length;
+	if (pomOpen !== pomClose) {
+		syntaxIssues.push(`POM: chaves desequilibradas (${pomOpen} abre, ${pomClose} fecha)`);
+	}
+	if (!cleanStep.includes('cypress-cucumber-preprocessor')) {
+		syntaxIssues.push('Step: import do cucumber-preprocessor não encontrado');
+	}
+
+	return {
+		stepTotal, stepWithImpl, stepWithoutImpl, stepFracWithImpl, stepFracWithoutImpl,
+		pomTotal, pomWithImpl, pomWithoutImpl, pomFracWithImpl, pomFracWithoutImpl,
+		syntaxIssues
+	};
 }
 
 export async function activate(context: vscode.ExtensionContext) {
@@ -208,16 +316,21 @@ export async function activate(context: vscode.ExtensionContext) {
 					}
 
 					try {
-						let result = await openAIcallStep(apiKey, message.text, message.model);
+						const elementSelectors = extractElementSelectors(message.text);
+						const selectorContext = buildSelectorContext(elementSelectors);
+						const textAssertions = extractTextAssertions(message.text);
+						const textAssertionContext = buildTextAssertionContext(textAssertions);
+						let result = await openAIcallStep(apiKey, message.text, message.model, selectorContext);
 						//console.log('response from openai for openAIcallStep:: ' + result);
 
 						if (result !== 'Failed to get a valid response from OpenAI.') {
 							apiResponseforStep = result;
-							apiResponseforPom = await openAIcallPom(apiKey, apiResponseforStep, message.model);
+							apiResponseforPom = await openAIcallPom(apiKey, apiResponseforStep, message.model, selectorContext + textAssertionContext);
 						}
 
+						const metrics = computeMetrics(apiResponseforStep, apiResponseforPom);
 						currentPanel.webview.postMessage({
-							type: 'message', pomCode: apiResponseforPom, stepCode: apiResponseforStep
+							type: 'message', pomCode: apiResponseforPom, stepCode: apiResponseforStep, metrics
 						});
 					}
 					catch (error: any) {
@@ -347,6 +460,37 @@ function getWebviewContent() {
 		    .hidden {
             	display: none;
         	}
+		.metrics-table {
+			width: 100%;
+			border-collapse: collapse;
+			font-family: 'Segoe UI', sans-serif;
+			font-size: 14px;
+			margin-top: 8px;
+		}
+		.metrics-table th {
+			background-color: #2d2d4e;
+			color: #94a3b8;
+			text-align: left;
+			padding: 8px 12px;
+			font-weight: bold;
+			letter-spacing: 0.5px;
+			width: auto;
+		}
+		.metrics-table td {
+			padding: 7px 12px;
+			text-align: left;
+			width: auto;
+			border-bottom: 1px solid #2a2a2a;
+		}
+		.metrics-table tr:nth-child(even) td {
+			background-color: #1e1e2e;
+		}
+		.metric-val {
+			font-weight: bold;
+			color: #7c83ff;
+		}
+		.metric-ok  { color: #4ade80; font-weight: bold; }
+		.metric-err { color: #f87171; font-weight: bold; }
 	    </style>
     </head>
 	
@@ -361,6 +505,29 @@ function getWebviewContent() {
 			document.getElementById("pomCodeText").value = "";
 			document.getElementById("stepCodeText").value = "";
 			document.getElementById("apiKeyTF").value = "";
+			document.getElementById("metricsPanel").classList.add("hidden");
+		}
+
+		function displayMetrics(m) {
+			document.getElementById("metricsPanel").classList.remove("hidden");
+			document.getElementById("m-step-total").textContent     = m.stepTotal;
+			document.getElementById("m-pom-total").textContent      = m.pomTotal;
+			document.getElementById("m-step-impl").textContent      = m.stepWithImpl;
+			document.getElementById("m-pom-impl").textContent       = m.pomWithImpl;
+			document.getElementById("m-step-noimpl").textContent    = m.stepWithoutImpl;
+			document.getElementById("m-pom-noimpl").textContent     = m.pomWithoutImpl;
+			document.getElementById("m-step-frac-impl").textContent    = (m.stepFracWithImpl * 100).toFixed(0) + "%";
+			document.getElementById("m-pom-frac-impl").textContent     = (m.pomFracWithImpl * 100).toFixed(0) + "%";
+			document.getElementById("m-step-frac-noimpl").textContent  = (m.stepFracWithoutImpl * 100).toFixed(0) + "%";
+			document.getElementById("m-pom-frac-noimpl").textContent   = (m.pomFracWithoutImpl * 100).toFixed(0) + "%";
+			const syntaxEl = document.getElementById("m-syntax-val");
+			if (m.syntaxIssues.length === 0) {
+				syntaxEl.textContent = "Nenhum erro detectado";
+				syntaxEl.className = "metric-ok";
+			} else {
+				syntaxEl.textContent = m.syntaxIssues.join(" | ");
+				syntaxEl.className = "metric-err";
+			}
 		}
 
 		function displayOut() {
@@ -422,9 +589,7 @@ function getWebviewContent() {
 			if ( event.data.pomCode ) {
 				document.getElementById("pomCodeText").value = event.data.pomCode;
 				document.getElementById("stepCodeText").value = event.data.stepCode;
-				// document.getElementById("pomCodeText").focus();
-				// document.getElementById("pomCodeText").selectionStart = 0;
-				// document.getElementById("pomCodeText").selectionEnd = 0;
+				if (event.data.metrics) { displayMetrics(event.data.metrics); }
 			}
 			else{
 				document.getElementById("txt").focus();
@@ -513,6 +678,53 @@ function getWebviewContent() {
 			<tr>
 				<td colspan=4>
 					<textarea id="stepCodeText" rows="8" cols="105" readonly="readonly"></textarea>
+				</td>
+			</tr>
+			<tr><td colspan=4>&nbsp;</td></tr>
+			<tr>
+				<td colspan=4>
+					<label class="fancy-label">M&#233;tricas de Qualidade do C&#243;digo Gerado</label>
+				</td>
+			</tr>
+			<tr>
+				<td colspan=4>
+					<div id="metricsPanel" class="hidden">
+						<table class="metrics-table">
+							<tr>
+								<th>M&#233;trica</th>
+								<th>Step Definition</th>
+								<th>POM</th>
+							</tr>
+							<tr>
+								<td>1.1 / 1.3 &mdash; Total de m&#233;todos gerados</td>
+								<td class="metric-val" id="m-step-total">&#8212;</td>
+								<td class="metric-val" id="m-pom-total">&#8212;</td>
+							</tr>
+							<tr>
+								<td>1.2 / 1.4 &mdash; M&#233;todos com implementa&#231;&#227;o</td>
+								<td class="metric-val" id="m-step-impl">&#8212;</td>
+								<td class="metric-val" id="m-pom-impl">&#8212;</td>
+							</tr>
+							<tr>
+								<td>1.2 / 1.4 &mdash; M&#233;todos sem implementa&#231;&#227;o</td>
+								<td class="metric-val" id="m-step-noimpl">&#8212;</td>
+								<td class="metric-val" id="m-pom-noimpl">&#8212;</td>
+							</tr>
+							<tr>
+								<td>1.5 / 1.7 &mdash; Fra&#231;&#227;o com implementa&#231;&#227;o</td>
+								<td class="metric-val" id="m-step-frac-impl">&#8212;</td>
+								<td class="metric-val" id="m-pom-frac-impl">&#8212;</td>
+							</tr>
+							<tr>
+								<td>1.6 / 1.8 &mdash; Fra&#231;&#227;o sem implementa&#231;&#227;o</td>
+								<td class="metric-val" id="m-step-frac-noimpl">&#8212;</td>
+								<td class="metric-val" id="m-pom-frac-noimpl">&#8212;</td>
+							</tr>
+							<tr>
+								<td colspan=3>1.9 &mdash; Erros sint&#225;ticos detectados: <span id="m-syntax-val">&#8212;</span></td>
+							</tr>
+						</table>
+					</div>
 				</td>
 			</tr>
 
