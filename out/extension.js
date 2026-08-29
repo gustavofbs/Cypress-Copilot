@@ -54,28 +54,6 @@ function buildSelectorContext(selectors) {
         .join('\n');
     return `\n\nCRITICAL - The user has explicitly provided CSS selectors for the following UI elements using the (selector) notation in the BDD steps. You MUST use these exact selectors in the Cypress Page Object class — do NOT invent or replace them:\n${list}`;
 }
-function extractTextAssertions(text) {
-    const results = [];
-    const regex = /\(([^()]+)\)\s*\[text:\s*([\s\S]*?)\]/g;
-    let match;
-    while ((match = regex.exec(text)) !== null) {
-        const selector = match[1].trim();
-        const assertionText = match[2].trim();
-        if (selector.length > 0 && assertionText.length > 0) {
-            results.push({ selector, text: assertionText });
-        }
-    }
-    return results;
-}
-function buildTextAssertionContext(assertions) {
-    if (assertions.length === 0) {
-        return '';
-    }
-    const list = assertions
-        .map((a, i) => `  ${i + 1}. selector '${a.selector}' → cy.get('${a.selector}').should('contain', '${a.text.replace(/'/g, "\\'")}')`)
-        .join('\n');
-    return `\n\nCRITICAL - The user has explicitly provided the exact expected text for the following assertions using the [text: ...] notation in the original BDD steps. This is the ONLY source of truth for these assertions. You MUST copy this text verbatim, character-for-character, into the corresponding .should('contain', ...) call — do NOT paraphrase, summarize, shorten, truncate, or substitute your own knowledge of the subject:\n${list}`;
-}
 async function openAIcallStep(userApiKey, inputText, modelName, selectorContext = '') {
     try {
         const openai = new openai_1.default({ apiKey: userApiKey });
@@ -279,13 +257,11 @@ async function activate(context) {
                     try {
                         const elementSelectors = extractElementSelectors(message.text);
                         const selectorContext = buildSelectorContext(elementSelectors);
-                        const textAssertions = extractTextAssertions(message.text);
-                        const textAssertionContext = buildTextAssertionContext(textAssertions);
                         let result = await openAIcallStep(apiKey, message.text, message.model, selectorContext);
                         //console.log('response from openai for openAIcallStep:: ' + result);
                         if (result !== 'Failed to get a valid response from OpenAI.') {
                             apiResponseforStep = result;
-                            apiResponseforPom = await openAIcallPom(apiKey, apiResponseforStep, message.model, selectorContext + textAssertionContext);
+                            apiResponseforPom = await openAIcallPom(apiKey, apiResponseforStep, message.model, selectorContext);
                         }
                         const metrics = computeMetrics(apiResponseforStep, apiResponseforPom);
                         currentPanel.webview.postMessage({
