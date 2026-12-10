@@ -1,5 +1,64 @@
 # Cypress Cucumber Copilot
 
+> **Sobre este fork**
+>
+> Este repositório é uma versão modificada do **Cypress Copilot**, de Suresh Babu Nettur, feita para um Trabalho de Conclusão de Curso (TCC). O projeto original e o artigo que o descreve ([IEEE](https://ieeexplore.ieee.org/document/10812696)) continuam sendo de seus autores. O conteúdo original do README segue abaixo desta seção. A única parte adaptada foi a de instalação.
+>
+> Conforme a Apache License 2.0, as alterações feitas neste fork estão listadas a seguir.
+
+## Alterações deste fork
+
+### 1. Seletores explícitos nos cenários BDD
+
+O texto de cada passo do cenário BDD pode indicar o seletor exato do elemento, para que a IA não invente seletores:
+
+| Notação | Exemplo | Código gerado |
+|---|---|---|
+| `(seletor)` | `clica no botão Salvar(button[data-index="2"])` | `cy.get('button[data-index="2"]')` |
+| `(seletor)[N]` | `clica no botão(#submit)[0]` | `cy.get('#submit').eq(0)` |
+| `(seletor)[text: ...]` | `deve aparecer o nome(.perfil)[text: Nome: João]` | `cy.get('.perfil').should('contain', 'Nome: João')` |
+
+- O texto entre `[text:` e `]` é copiado literalmente na asserção, sem resumo nem corte.
+- A notação é removida do texto do `Given`/`When`/`Then` e preservada como comentário `// bdd: <seletor>` dentro do step. É por esse comentário que a informação chega à segunda chamada à IA, que gera o Page Object.
+- Sem seletor explícito, botões continuam sendo localizados pelo texto (`cy.contains('button', 'texto')`).
+
+### 2. Prompt de sistema reescrito ([src/config.json](src/config.json))
+
+O `system_prompt_code` passou a trazer regras explícitas para o código gerado, entre elas:
+
+- uso apenas de `Given`/`When`/`Then` (`And`/`But` não são exportados pelo `@badeball/cypress-cucumber-preprocessor`);
+- imports relativos (`'../pages/LoginPage'`) em vez de aliases (`@pages/...`);
+- Page Objects como classes com métodos `static` e export nomeado, com o nome do arquivo igual ao da classe;
+- `timeout` apenas no `cy.get()`, e `cy.intercept()` sempre antes da ação que dispara a requisição;
+- `.eq(N)` para seletores repetidos;
+- verificação final, feita pelo próprio modelo, de que seletores e textos foram usados exatamente como no BDD.
+
+O exemplo *few-shot* (login do Sauce Demo) também foi atualizado para usar a notação de seletores e os seletores reais da página.
+
+### 3. Repasse dos seletores entre as chamadas à IA ([src/extension.ts](src/extension.ts))
+
+A extensão extrai os seletores `(…)` do cenário e os envia como contexto adicional nas duas chamadas: a que gera os *step definitions* e a que gera o Page Object. Antes, o Page Object era gerado só a partir do step e perdia esses seletores.
+
+### 4. Painel de métricas de qualidade do código gerado
+
+Depois de cada geração, a interface mostra uma tabela com:
+
+| Métrica | Step Definition | POM |
+|---|---|---|
+| Total de métodos gerados | ✓ | ✓ |
+| Métodos com e sem implementação | ✓ | ✓ |
+| Fração de métodos com e sem implementação | ✓ | ✓ |
+| Erros sintáticos: chaves desbalanceadas | ✓ | ✓ |
+| Erros sintáticos: falta do import do cucumber-preprocessor | ✓ | — |
+
+As métricas são heurísticas, calculadas com expressões regulares sobre o texto gerado. Elas não substituem a execução real dos testes.
+
+### 5. Outros
+
+- Adicionado `.gitignore` (`node_modules/`, `*.vsix`, logs).
+
+---
+
 Cypress Copilot is a Visual Studio Code extension that accelerates BDD (Behavior Driven Development) testing with AI-generated code suggestions.<br>
 It allows users to input or copy-paste BDD scenarios, select an OpenAI model, and instantly generate code for step definitions and POM (Page Object Model) implementations.
 <br><br>
@@ -67,14 +126,43 @@ Before using Cypress Copilot, ensure you have the following installed:
 
 ## Installation
 
+> **Nota (fork):** a versão publicada no Marketplace é a original, sem as alterações descritas no topo deste README. Para usar esta versão, instale a partir do código-fonte, de uma das duas formas abaixo.
+
+### Opção A: rodar a partir do código-fonte (modo desenvolvimento)
+
+```bash
+git clone <url-deste-repositório>
+cd Cypress-Copilot
+npm install
+npm run compile
+```
+
+Abra a pasta no VS Code e pressione `F5`. Uma nova janela (*Extension Development Host*) abre com a extensão carregada.
+
+### Opção B: gerar e instalar o pacote `.vsix`
+
+```bash
+npm install
+npx @vscode/vsce package          # gera ccaia-<versão>.vsix
+code --install-extension ccaia-*.vsix
+```
+
+Outra forma: no VS Code, abra a aba **Extensions**, clique em `...` e escolha **Install from VSIX...**, selecionando o arquivo gerado.
+
+### Abrir a extensão
+
+Abra a paleta de comandos (`Ctrl+Shift+P`, ou `Cmd+Shift+P` no macOS) e execute **Generate Cypress Code Using AI**.
+
+<details>
+<summary>Instalação original (Marketplace, sem as alterações deste fork)</summary>
+
 1. Open Visual Studio Code.
 2. Go to the **Extensions** view by clicking the Extensions icon in the Activity Bar.
 3. Search for **Cypress Copilot**.
 4. Click **Install** to add the extension to your environment.
 5. Once installed, activate the extension by opening the Command Palette (`Ctrl+Shift+P` or `Cmd+Shift+P` on macOS) and select `Cypress Copilot`.
 
-Alternatively, install via the command line using vsce:
-    vsce install cypress-copilot
+</details>
 
 ## Configuration
 
